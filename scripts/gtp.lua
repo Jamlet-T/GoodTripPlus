@@ -5,7 +5,7 @@ local console_output = require("scripts.gtp_console").write
 local map_key_device = require("scripts.gtp_device")
 -- 版本号：与 metadata.xml 保持一致。log.txt 里靠这一行确认「实际加载的是哪一版」，
 -- 排查「改了没生效 / 没重启」时是第一手证据。
-gt.VERSION = "3.2.1"
+gt.VERSION = "3.2.2"
 -- 部署工具生成的源码指纹；开发源码本身无需维护第二个版本号。
 local build_ok, build = pcall(require, "scripts.gtp_build")
 gt.BUILD = build_ok and type(build) == "string" and build or "source"
@@ -87,16 +87,13 @@ local cursor_repeat = require("scripts.gtp_cursorrepeat").new()
 -- 光标颜色预设：白色箭头贴图按乘法着色，返回 {r, g, b}。
 local cursor_color = require("scripts.gtp_cursorcolor")
 local draw_room_highlight = require("scripts.gtp_roomhighlight")
--- 光标淡入（2026-10-05 用户要求：与隐藏房候选标记 / 地图边界高亮同一节奏）：
--- 按住地图键后先等几帧、再渐显，免得光标在 MinimapAPI 的大地图还没就位时就先冒出来
--- （2.1.2 修好「重开时光标贴回当前房间」之后尤其明显 —— 那时地图刚重建，光标已经画了）。
--- 计数口径刻意与 delver/render.lua 的 tab_hold_cnt 一致（THRESHOLD=3 / MAX=9：
--- 第 4 帧起可见，alpha 由 1/9 渐到 1，约 0.2 秒）。**那边改了这边要一起改。**
--- 为什么不直接复用 delver 的 get_fade()：它在「被忽略的层」（回溯线 / STAGE8 / 贪婪模式 /
--- 镜像外维度）恒为 0，而传送光标在这些层必须照常工作（那些层只是**标记**没意义）。
-local CURSOR_FADE_MIN = -3
-local CURSOR_FADE_MAX = 9
+-- 光标淡入：由已提交的地图按住状态驱动，在 60Hz 渲染帧平滑渐显。
+-- 首帧保持 fade == 0 避开大地图刚切大时抢先冒出，随后 8 个渲染帧（约 5 个游戏更新，
+-- 与 MiniMAPI 大地图淡入同拍）渐显至不透明；松手后立即归零。
+local CURSOR_FADE_MIN = -1
+local CURSOR_FADE_MAX = 8
 local mmp_ctrl_fade = CURSOR_FADE_MIN
+local mmp_map_hold
 
 -- 隐藏房现场诊断的去重表（按「层 + 目标格」，new_level 清空）
 local secret_diag_logged = {}
@@ -768,12 +765,15 @@ function gt:is_map_key_pressed(controller)
     if controller_key~=nil then return Input.IsButtonPressed(controller_key,gamepad_device) end
     return Input.IsActionPressed(ButtonAction.ACTION_MAP,gamepad_device)
 end
-function gt:get_map_input_sample()
-    local game=Game()
+function gt:get_map_hold_state()
     local controller=primary_controller()
-    -- 没有玩家时取消按住计数，而不是把它当成一次松键。
-    local suspended=controller==nil or game:IsPaused()
-    return not suspended and gt:is_map_key_pressed(controller), game:GetFrameCount(), suspended
+    local game=Game()
+    if controller==nil or game:IsPaused() then return false,false,0 end
+    if gt.read_map_hold then return gt:read_map_hold(game:GetFrameCount(),controller) end
+    return gt:is_map_key_pressed(controller),true,0
+end
+local function map_input_clock()
+    if Isaac.GetFrameCount then return Isaac.GetFrameCount() end
 end
 function gt:get_map_base_opacity(api)
     return Options and Options.MapOpacity or api:GetConfig('TransparencyLargeMap')
@@ -835,7 +835,8 @@ function gt:map_input_override(entity,hook,action)
     end
     -- 输入钩子可以早于渲染；不要依赖渲染帧或开局回调缓存的玩家。
     local controller=primary_controller()
-    if controller==nil or owner.ControllerIndex~=controller or Game():IsPaused() then return nil end
+    local game=Game()
+    if controller==nil or owner.ControllerIndex~=controller or game:IsPaused() then return nil end
     if not map_action then
       local map_held=gt:is_map_key_pressed(controller)
       if shoot_action then
@@ -859,7 +860,12 @@ function gt:map_input_override(entity,hook,action)
       end
       return nil
     end
-    if hook==InputHook.IS_ACTION_PRESSED then return gt:is_map_key_pressed(controller) end
+    if hook==InputHook.IS_ACTION_PRESSED then
+      if gt.sample_engine_map_input then
+        return gt:sample_engine_map_input(game:GetFrameCount(),map_input_clock(),controller)
+      end
+      return gt:is_map_key_pressed(controller)
+    end
     if hook==InputHook.IS_ACTION_TRIGGERED then return gt:is_map_key_triggered(controller) end
     if hook==InputHook.GET_ACTION_VALUE then return gt:is_map_key_pressed(controller) and 1 or 0 end
 end
@@ -1356,8 +1362,7 @@ function gt:get_cursor_speed()
     return 2
 end
 --
--- 光标的不透明度系数 [0, 1]。0 ＝ 这一刻还不该画（淡入还没开始，前 4 帧）。
--- 节奏与隐藏房候选标记 / 地图边界高亮一致（同口径的帧计数，见文件上方 CURSOR_FADE_*）。
+-- 光标按已提交的按住状态在渲染帧渐显（首帧为 0，随后 8 帧与大地图同步淡入）。
 function gt:get_cursor_fade()
     if mmp_ctrl_fade <= 0 then
       return 0
@@ -1682,7 +1687,6 @@ function gt:tab_action(view)
       if clicked then
         gt:try_cursor_travel(gt:get_cursor_grid_index(mmp_ctrl_pos), 'mouse')
       end
-      -- 淡入计数：按住期间逐帧 +1（与 delver/render.lua 的 tab_hold_cnt 同口径）
       mmp_ctrl_fade = math.min(mmp_ctrl_fade + 1, CURSOR_FADE_MAX)
     else
       mmp_ctrl = false
@@ -1697,9 +1701,10 @@ end
 function gt:step()
     -- 若开局刷新没有执行，或玩家尚未创建，让下一帧自行取得主玩家。
     player = Isaac.GetPlayer(0)
-    if gt.update_map_input then gt:update_map_input() end
     local paused = Game():IsPaused()
     local controller = player and player.ControllerIndex
+    if gt.reset_map_input and (paused or controller==nil) then gt:reset_map_input(true) end
+    local held,ready,_,hold_id = gt:get_map_hold_state()
     local force = false
     if player and not paused then
       local device = map_key_device.input_device(controller)
@@ -1708,7 +1713,9 @@ function gt:step()
         or Input.IsActionTriggered(ButtonAction.ACTION_PILLCARD,device)
     end
     local view = player and not paused and gt:prepare_floor_read('render', force)
-    if not view then
+    if not ready then view=nil end
+    -- 两次渲染之间可能已经松手又按下，旧光标不能跟到下一次按键。
+    if not view or (mmp_ctrl and mmp_map_hold~=hold_id) then
       if not player then tainted_shoot_latched = false end
       mmp_ctrl = false
       mmp_ctrl_fade = CURSOR_FADE_MIN
@@ -1716,9 +1723,10 @@ function gt:step()
       local pos, motion = gt:get_mouse_screen_pos()
       mouse_probe:update(mouse_cursor, {x=pos.X, y=pos.Y, motion_x=motion.X, motion_y=motion.Y,
         down=Input.IsMouseBtnPressed(0), active=false})
-      return
+      if not view then return end
     end
-    if gt:is_map_key_pressed(controller) then
+    if held then
+      mmp_map_hold=hold_id
       gt:tab_action(view)
     else
       if mmp_ctrl and gt:can_open_cursor(view).ok then
@@ -1804,6 +1812,7 @@ function gt:new_room()
 end
 --
 function gt:new_level()
+    if gt.reset_map_input then gt:reset_map_input(true) end
     tainted_shoot_latched = false
     tele_pending, tele_door_slot, tele_maze, tele_cd = nil, -1, false, 0
     local game = Game()
@@ -1857,7 +1866,16 @@ end)
 -- ⚠️ 各退出路径（退出到桌面 / Alt+F4 / 崩溃）是否都触发未实测，所以不把它当唯一保障。
 if ModCallbacks.MC_PRE_GAME_EXIT then
   gt:AddCallback(ModCallbacks.MC_PRE_GAME_EXIT, function()
+    if gt.reset_map_input then gt:reset_map_input(true) end
     pcall(gt.save_door_state, gt)
+  end)
+end
+if ModCallbacks.MC_POST_UPDATE then
+  gt:AddCallback(ModCallbacks.MC_POST_UPDATE, function()
+    if not gt.advance_map_input then return end
+    local game=Game()
+    local controller=not game:IsPaused() and primary_controller() or nil
+    gt:advance_map_input(game:GetFrameCount(),map_input_clock(),controller,map_key_device.uses_input_slots())
   end)
 end
 gt:AddCallback(ModCallbacks.MC_POST_RENDER, gt.step)

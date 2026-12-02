@@ -109,9 +109,8 @@ gt:AddCallback(ModCallbacks.MC_POST_NEW_ROOM, function()
   render.refresh()
 end)
 
--- 按住地图键时把标记淡入（松开**立即消失**，见 delver/render.lua 的 tab_hold_check）。
--- 注意：这个计数**与开关无关** —— 地图边界高亮（gtp_mapbounds.lua）也读它来同步
--- 淡入与显示条件，所以关掉隐藏房标记时不能让它停摆（2026-10-03）。
+-- 后台更新候选，无条件维护地图输入桥缺失时的淡入计数。
+-- 标记与边界共用 delver/render.lua 的 get_fade，接入后读取游戏更新提交的按住状态。
 gt:AddCallback(ModCallbacks.MC_POST_UPDATE, function()
   render.update()
   render.tab_hold_check()

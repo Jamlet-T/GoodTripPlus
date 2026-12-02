@@ -24,6 +24,7 @@ end
 local function slot_api()
   return Input ~= nil and type(Input.GetKeyboardDeviceId) == "function"
 end
+M.uses_input_slots = slot_api
 -- 键盘查询槽位。J514+ 固定 0；旧版本跟随玩家自己的索引（J510+ 键盘 = -2）。
 function M.keyboard_device(controller)
   if slot_api() then return 0 end

@@ -166,14 +166,14 @@ local function update_marker()
 end
 
 function M.tab_hold_check()
-  if state.is_ignored() then return end
+  if state.is_ignored() or (gt and gt.get_map_hold_fade) then return end
 
-  local controller_id = Isaac.GetPlayer(0).ControllerIndex
   local pressed
   if gt and gt.is_map_key_pressed then
     pressed = gt:is_map_key_pressed()
   else
-    pressed = Input.IsActionPressed(ButtonAction.ACTION_MAP, controller_id)
+    local player = Isaac.GetPlayer(0)
+    pressed = player and Input.IsActionPressed(ButtonAction.ACTION_MAP, player.ControllerIndex)
   end
   if pressed then
     -- 淡入保留：按住时逐帧 +1，直到 TAB_HOLD_MAX
@@ -185,14 +185,11 @@ function M.tab_hold_check()
   end
 end
 
--- 供本模组其它模块使用：地图边界高亮（gtp_mapbounds.lua）与隐藏房候选标记共用
--- **同一份**淡入节奏，所以直接读这里的计数，而不是自己再数一遍。
--- 返回淡入系数 [0, 1]；0 表示现在不该画（没按住地图键 / 还没淡入 / 层被忽略）。
+-- 地图边界高亮和隐藏房候选标记共用淡入系数；地图输入桥就绪时，直接读取提交后的状态。
 function M.get_fade()
-  if state.is_ignored() or tab_hold_cnt <= 0 then
-    return 0
-  end
-  return tab_hold_cnt / TAB_HOLD_MAX
+  if state.is_ignored() then return 0 end
+  if gt and gt.get_map_hold_fade then return gt:get_map_hold_fade() end
+  return math.max(tab_hold_cnt, 0) / TAB_HOLD_MAX
 end
 
 local function refresh()
@@ -235,11 +232,10 @@ end
 function M.render()
   -- PEFFECT/道具回调可能晚于 POST_UPDATE；在任何显示闸门前消费这一帧的新证据。
   M.update()
-  if state.is_ignored() then return end
+  local fade = M.get_fade()
+  if fade <= 0 then return end
 
   if state.is_lost_cursed() or state.is_off_grid() then return end
-
-  if tab_hold_cnt <= 0 then return end
 
   if not gt:get_config_bool("ShowSecretMarkers", false) then return end
 
@@ -287,7 +283,7 @@ function M.render()
     end
     sprite.Color = Color(
       colors[1], colors[2], colors[3],
-      alpha * (tab_hold_cnt / TAB_HOLD_MAX),
+      alpha * fade,
       0, 0, 0
     )
     sprite:Render(pos)
